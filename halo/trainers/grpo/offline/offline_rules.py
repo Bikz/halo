@@ -62,7 +62,7 @@ def reject_offline_pp_options(args, parallelism_config, peft_config, compute_met
 
 
 def selects_gemma4_tokens(model, args, parallelism_config, moe_balancing: str | None) -> bool:
-    """Only the causal text path with a boolean logits selector and no pad-dependent routing objective."""
+    """Only causal text with local experts and no pad-dependent routing objective."""
     if not isinstance(model, (Gemma4ForCausalLM, Gemma4ForConditionalGeneration)):
         return False
     text = text_config(model.config)

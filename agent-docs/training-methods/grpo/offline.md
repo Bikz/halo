@@ -92,11 +92,11 @@ The default path materializes `[B, T_completion, vocab]` logits, the memory peak
 
 ### Gemma 4 expert dispatch
 
-Gemma 4 MoE keeps the padded grid for attention and routing. Changing a projection's row count can change bf16 rounding enough to select a different expert. EP sends only tokens with an active attention mask, including prompt tokens, and puts the expert results back in their original rows. A checkpoint keeps the row indices for recomputation.
+Gemma 4 MoE keeps the padded grid for attention and routing. Changing a projection's row count can change bf16 rounding enough to select a different expert. EP sends the active tokens, including prompts, and any additional positions that predict a supervised token after a gap in the mask. It puts the expert results back in their original rows. A checkpoint keeps the row indices for recomputation.
 
 On sliding layers served by FlexAttention, the trainer groups up to 16 rows in one call. It pads each row to a whole number of 128-token tiles and shifts that row's key bounds by the same offset. No tile straddles rows. Each query visits the same keys in the original order, and the output projection still sees the padded batch. The group limit bounds the size of the block index tables.
 
-The language head projects only positions that predict real completion tokens. The trainer restores the scores to the completion grid before computing the loss. An empty completion contributes no score.
+The language head keeps the same completion grid for its forward and backward matrix products. Changing the row count can perturb the bf16 gradient of the last hidden state. The objective masks out empty completions as usual.
 
 This path applies during full fine-tuning of causal text with local EP, `sdpa_flex_sliding` and the full-logits scorer. It requires a training batch size above one, disabled dropout, zero KL and `moe_balancing: none`. Evaluation, shared KV layers and per-layer input embeddings keep the regular scorer.
 

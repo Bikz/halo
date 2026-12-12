@@ -15,6 +15,7 @@ step's denominator."""
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, Union
 
 import datasets
@@ -431,26 +432,19 @@ class OfflineGRPOTrainer(
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
         if self._scores_full_logits:
+            expert_rows = nullcontext()
+            options = {}
             if getattr(self, "_select_gemma4_tokens", False) and model.training:
-                valid = attention_mask[:, -logits_to_keep:].bool()
-                # Each completion token is predicted by its predecessor, including the last prompt token.
-                sites = torch.zeros_like(attention_mask, dtype=torch.bool)
-                sites[:, -logits_to_keep - 1 : -1] = valid
-                with gemma4_active_tokens(attention_mask):
-                    logits = model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        logits_to_keep=sites,
-                        use_cache=False,
-                        group_flex_rows=True,
-                    ).logits
-                labels = input_ids[:, -logits_to_keep:][valid]
-                scores = selective_log_softmax(logits[None], labels[None])
-                return scores.new_zeros(valid.shape).masked_scatter_(valid, scores)
-            # +1 because the last logit (next-token pred) is excluded below.
-            logits = model(
-                input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
-            ).logits
+                # A masked key can still predict a supervised token immediately after it.
+                needed = attention_mask.to(dtype=torch.bool, copy=True)
+                needed[:, -logits_to_keep - 1 : -1] |= attention_mask[:, -logits_to_keep:].bool()
+                expert_rows = gemma4_active_tokens(needed)
+                options = {"group_flex_rows": True, "use_cache": False}
+            # Keep the original head grid. Its row count can change the hidden-state gradient in bf16.
+            with expert_rows:
+                logits = model(
+                    input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1, **options
+                ).logits
             logits = logits[:, :-1, :]  # (B, L-1, V)
 
             input_ids = input_ids[:, -logits_to_keep:]

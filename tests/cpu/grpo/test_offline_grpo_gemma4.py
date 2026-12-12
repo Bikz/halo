@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Gemma 4 offline GRPO keeps projection shapes while reducing expert traffic, head work and attention calls."""
+"""Gemma 4 offline GRPO keeps projection shapes while reducing expert traffic and attention calls."""
 
 from unittest.mock import patch
 
@@ -58,13 +58,17 @@ def trainer(tmp_path):
     )
 
 
-@pytest.mark.parametrize("empty", [False, True])
-def test_the_decoder_retains_its_grid_and_recomputation_routes_the_same_real_tokens(trainer, empty):
+@pytest.mark.parametrize("layout", ["ordinary", "single", "empty", "gapped", "gapped-bool"])
+def test_the_decoder_retains_its_grid_and_recomputation_routes_the_same_needed_tokens(trainer, layout):
+    empty = layout == "empty"
     model = trainer.model
     layers = model.model.language_model.layers
     for block in layers:
         block.experts = EPGemma4MoELayer(block.experts, single_process_ep_config(block.experts.num_experts))
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    lengths = [(1, 8), (5, 2), (7, 0), (3, 7)]
+    if layout == "single":
+        lengths = [(p, min(c, 1)) for p, c in lengths]
     batch = trainer.data_collator(
         [
             {
@@ -74,10 +78,18 @@ def test_the_decoder_retains_its_grid_and_recomputation_routes_the_same_real_tok
                 "group_size": 2,
                 "advantage": 1.0 - i,
             }
-            for i, (p, c) in enumerate([(1, 8), (5, 2), (7, 0), (3, 7)])
+            for i, (p, c) in enumerate(lengths)
         ]
     )
     ids, mask, keep = trainer._joined_rows(batch)
+    gapped = layout.startswith("gapped")
+    if gapped:
+        mask[0, -keep + 1] = 0
+        mask[1, -keep - 1] = 0
+    if layout == "gapped-bool":
+        ids = ids * mask
+        mask = mask.bool().repeat_interleave(2, dim=1)[:, ::2]
+    original = mask.clone()
     targets = mask[:, -keep:]
 
     def score(training):
@@ -93,14 +105,17 @@ def test_the_decoder_retains_its_grid_and_recomputation_routes_the_same_real_tok
     with patch.object(expert, "_dispatch_compute_combine", wraps=expert._dispatch_compute_combine) as dispatch:
         reference, dense_grads = score(False)
         actual, grads = score(True)
+    assert mask.equal(original)
     assert calls[1]["input_ids"].equal(ids) and calls[1]["attention_mask"].equal(mask)
     assert "group_flex_rows" not in calls[0] and calls[1]["group_flex_rows"]
-    selector = calls[1]["logits_to_keep"]
-    assert selector.dtype == torch.bool
-    assert selector.nonzero().equal(targets.nonzero() + torch.tensor([0, ids.size(1) - keep - 1]))
+    assert calls[0]["logits_to_keep"] == calls[1]["logits_to_keep"] == keep + 1
+    required = mask.bool().clone()
+    rows, cols = targets.nonzero(as_tuple=True)
+    required[rows, cols + ids.size(1) - keep - 1] = True
+    assert int((required & ~mask.bool()).sum()) == (2 if gapped else 0)
     padded, forward, replay = [call.args for call in dispatch.call_args_list]
     for full, compact, repeated in zip(padded[:3], forward[:3], replay[:3], strict=True):
-        assert compact.equal(full[mask.flatten().bool()]) and repeated.equal(compact)
+        assert compact.equal(full[required.flatten()]) and repeated.equal(compact)
     torch.testing.assert_close(actual, reference, atol=1e-6, rtol=1e-5)
     assert grads.keys() == dense_grads.keys() and grads
     for name in grads:
@@ -116,26 +131,26 @@ def test_live_functional_attention_dropout_and_balancing_keep_padded_scoring(tra
         assert not selects_gemma4_tokens(model, args, parallelism, "none")
 
 
-def test_aligned_flex_tiles_isolate_rows_and_reuse_the_single_sequence_layout():
+@pytest.mark.parametrize(("n", "group"), [(137, sliding._ROWS_PER_CALL), (256, 2)])
+def test_aligned_flex_tiles_isolate_rows_and_reuse_the_single_sequence_layout(n, group):
     torch.manual_seed(43)
-    n = 137
     ids = torch.arange(n)
     left = torch.tensor([0, 6, 30])[:, None, None]
     span = ids[:, None] - ids[None]
     mask = ((ids >= left) & (span >= 0) & (span < 128))[:, None]
     x = [torch.randn(3, n, h, 16, dtype=torch.float64).transpose(1, 2).requires_grad_() for h in (2, 1, 1)]
-    aligned = sliding.row_block_masks(mask, sliding._ROWS_PER_CALL)
+    aligned = sliding.row_block_masks(mask, group)
     assert len(sliding.row_block_masks(mask)) == len(x[0])
-    assert aligned is sliding.row_block_masks(mask, sliding._ROWS_PER_CALL)
+    assert aligned is sliding.row_block_masks(mask, group)
     with (
         patch.object(flex_api, "_validate_device", no_device_check),
         patch.object(sliding, "_compiled_flex", wraps=flex_api.flex_attention) as kernel,
     ):
-        actual = sliding._block_sparse_attention(*x, aligned, 0.125, sliding._ROWS_PER_CALL)
-    kernel.assert_called_once()
-    for tensor in kernel.call_args.args:
-        assert tensor.is_contiguous() and tensor._base is None
-        assert tensor.shape[0] == 1 and tensor.shape[-2] == len(x[0]) * 256
+        actual = sliding._block_sparse_attention(*x, aligned, 0.125, group)
+    for call, rows in zip(kernel.call_args_list, mask.split(group), strict=True):
+        for tensor in call.args:
+            assert tensor.is_contiguous() and tensor._base is None
+            assert tensor.shape[0] == 1 and tensor.shape[-2] == len(rows) * 256
     q, k, v = x
     expected = torch.nn.functional.scaled_dot_product_attention(
         q, k.repeat_interleave(2, 1), v.repeat_interleave(2, 1), attn_mask=mask, scale=0.125
@@ -149,8 +164,8 @@ def test_aligned_flex_tiles_isolate_rows_and_reuse_the_single_sequence_layout():
         torch.testing.assert_close(a, b)
         assert not a[0].count_nonzero()
     disjoint = mask.clone()
-    disjoint[1, 0, -1, 32] = False
-    assert sliding.row_block_masks(disjoint, sliding._ROWS_PER_CALL) is None
+    disjoint[1, 0, -1, -2] = False
+    assert sliding.row_block_masks(disjoint, group) is None
 
 
 if __name__ == "__main__":

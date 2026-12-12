@@ -31,10 +31,10 @@ track: "opt-gemma"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Gemma 4 routes the padded grid but sends only active tokens to experts"
+title: "Gemma 4 compacts expert dispatch and groups isolated sliding attention rows"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Keep the original projection shapes for attention and routing. Compact the payload at expert dispatch, replay the indices under checkpointing and project only states that predict completion tokens."
+description: "Preserve attention, router and language head projection shapes. Dispatch only rows needed for attention or supervision, replay their indices under checkpointing and group tile-aligned rows for sliding attention."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it

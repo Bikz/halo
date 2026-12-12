@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Padding changes the shapes of attention and router projections. Changing those shapes can change which experts a token reaches. Gemma keeps the original grid through both projections, dispatches only active tokens and reuses their indices on checkpoint replay. The head projects the predecessors of supervised tokens, an idea also described in [earlier public work](https://github.com/valtteri-hashlist/halo/blob/e67ebf40d98285342a479780f79d80fa749d6ae5/competition/submission.yaml).
+Changing projection shapes can change expert selection and bf16 gradients. Gemma keeps the original attention, router and language head projections. It dispatches only the rows needed for attention or supervision and reuses their indices during checkpoint replay. Sliding attention groups tile-aligned rows while keeping their masks separate.
 
 ## Result
 
@@ -32,7 +32,7 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+We tested the selective language head described in [earlier public work](https://github.com/valtteri-hashlist/halo/blob/e67ebf40d98285342a479780f79d80fa749d6ae5/competition/submission.yaml). We dropped that change after a bf16 backward check exposed a difference in the hidden-state gradient.
 
 ## Limits
 
