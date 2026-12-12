@@ -15,7 +15,9 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Qwen3 scores just the real reply targets. The final label has no subsequent target to predict, so its embedding can be omitted. Each document keeps its original rotary positions and has separate attention boundaries. Training can save the last layers for backward if the remaining memory covers loss, gradients and optimizer state. The Hopper optimizer shares descriptor transfers across updates while preserving its single-parameter kernels.
+
+Related public entries listed in the manifest cover packing, checkpoint retention or optimizer grouping. The implementation here uses a separate prefix layout, explicit allocation accounting and singleton descriptor staging.
 
 ## Result
 

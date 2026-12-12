@@ -31,10 +31,10 @@ track: "opt-hf"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Qwen3 trains isolated answer prefixes with a memory budget for recomputation"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Keep only causal prefixes and the states that predict replies. Retain a budgeted suffix of decoder layers. Stage Hopper optimizer descriptors together while preserving the original single-parameter updates."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -149,7 +149,7 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["https://github.com/Droptops/halo/blob/0dbaacd9a1d2e84694f82a32b87008a6867e9bc2/competition/submission.yaml", "https://github.com/Gogo2015/halo/blob/26142b0b0a75639aa7b7e8ce886fcee59cb8cf8c/competition/submission.yaml", "https://github.com/valtteri-hashlist/halo/blob/dc4920aa2c6bba3347b693c6a0bc8f25aad680d3/competition/submission.yaml"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to

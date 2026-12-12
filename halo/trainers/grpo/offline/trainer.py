@@ -76,6 +76,7 @@ from halo.trainers.grpo.offline.offline_rules import (
     resolve_pp_max_length,
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
+from halo.trainers.grpo.offline.qwen3_rows import can_pack_qwen3, qwen3_logps, qwen3_training_attention
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -93,6 +94,7 @@ class OfflineGRPOTrainer(
     """Full fine-tuning freezes run-start per-token reference scores in each checkpoint; PEFT scores its base with
     adapters disabled; native expert LoRA uses an explicit frozen base model."""
 
+    _pack_qwen3 = False
     _tag_names = ["trl", "offline-grpo"]
 
     # Single-forward objective whose denominators come from batch metadata alone; the KL reference
@@ -135,6 +137,7 @@ class OfflineGRPOTrainer(
         ref_model: PreTrainedModel | nn.Module | None = None,
         parallelism_config: "ParallelismConfig" = None,
         save_sharded_ep: bool = False,
+        auto_attention: bool = False,
         **kwargs,
     ):
         resume_context_given = "resume_checkpoint" in kwargs
@@ -171,6 +174,7 @@ class OfflineGRPOTrainer(
         self._use_chunked_grpo_logprobs |= forwards_rows_alone(
             args, parallelism_config, getattr(model, "config", None)
         )
+        self._pack_qwen3 = auto_attention and peft_config is None and can_pack_qwen3(model, args, parallelism_config)
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
@@ -334,6 +338,9 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
+        if self._pack_qwen3:
+            with qwen3_training_attention(self.model):
+                return super().training_step(model, inputs, num_items_in_batch)
         return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
@@ -425,6 +432,12 @@ class OfflineGRPOTrainer(
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
         if self._scores_full_logits:
+            if (
+                getattr(self, "_pack_qwen3", False)
+                and model.training
+                and self.model.config._attn_implementation == "flash_attention_3"
+            ):
+                return qwen3_logps(model, input_ids, attention_mask, logits_to_keep)
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
                 input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1

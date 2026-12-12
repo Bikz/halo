@@ -9,6 +9,12 @@ Offline GRPO trains on pre-collected, off-policy data: several completions per p
 
 ![Offline GRPO pipeline: per-group advantages at tokenization, then a floored per-token loss with optional k3 KL, normalized by loss_type](../../assets/diagrams/offline_grpo_pipeline.png)
 
+## Single-device Qwen3 training
+
+When the attention backend is unpinned, the offline script can train dense Qwen3 on Hopper with deterministic FlashAttention 3. Each example contributes its original prompt and all but the final answer token to one stream. Per-example offsets isolate attention, and the original padded column indices preserve rotary positions. Only the predecessors of real answer tokens reach the vocabulary head. A reply with no tokens contributes no loss.
+
+The path requires BF16, standard RoPE, full attention, disabled dropout, no adapter or KL term and the full-logits scorer. The backend stays active through backward recomputation and resets before evaluation. A conservative device-memory estimate can keep the last decoder blocks in memory. The estimate reserves the optimizer, gradients and selected vocabulary rows. Higher throughput can cost additional peak memory.
+
 ## Dataset
 
 Three conversational columns. A group is one **row**: put every completion of a prompt in one row, since two rows with the same prompt stay two groups.

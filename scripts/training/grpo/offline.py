@@ -197,6 +197,7 @@ def main():
 
     export_processor = load_export_processor(model_config, args, tokenizer)
     trainer = OfflineGRPOTrainer(
+        auto_attention=model_config.attn_implementation is None,
         model=model,
         args=offline_grpo_config,
         train_dataset=train_dataset,

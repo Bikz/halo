@@ -57,6 +57,8 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
+# Bound host lookahead so kernels start before the optimizer finishes walking a model.
+_SINGLETONS_PER_COPY = 32
 # B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
 # which compiles to a lone tensor's per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
@@ -256,7 +258,7 @@ def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdat
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
-def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
+def _launch_tables(updates: Sequence[_FusedUpdate], *, singleton: bool = False) -> tuple[Tensor, Tensor, int]:
     """The int64 index table, the fp32 scalar table (rounded from Python floats as the launcher rounds a float
     argument) and the total program count. An empty update owns no program."""
     # One launch shares each role's dtype, so the first update's tensors give every role's base and element size.
@@ -269,11 +271,11 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
     num_programs = 0
     for update in updates:
         n = update.tensors[0].numel()
-        first_programs.append(num_programs)
+        first_programs.append(0 if singleton else num_programs)
         numels.append(n)
         seeds.append(update.seed)
         for column, tensor, base, size in zip(offsets, update.tensors, bases, sizes, strict=True):
-            byte_offset = tensor.data_ptr() - base
+            byte_offset = 0 if singleton else tensor.data_ptr() - base
             if tensor.numel() != n or not tensor.is_contiguous() or byte_offset % size:
                 raise ValueError(
                     f"AdamWBF16 steps contiguous, element-aligned local shards: got a {tuple(tensor.shape)} "
@@ -330,10 +332,32 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
+@functools.cache
+def _stage_singletons(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0)
+
+
+def _launch_singletons(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
+    """Share one asynchronous metadata copy. Each kernel keeps its own bases, flags and block numbering."""
+    index, hparams, _ = _launch_tables(updates, singleton=True)
+    # Seven int64 fields need one pad word to start every table on a 16-byte boundary. Reinterpret
+    # the scalars as bits so that small epsilon and decay coefficients are rounded only once.
+    slab = torch.cat((index.T, index[:1].T, hparams.T.contiguous().view(torch.int64)), dim=1)
+    slab = slab.pin_memory().to(updates[0].tensors[0].device, non_blocking=True)
+    indices = slab[:, :_INDEX_ROWS, None].unbind()
+    scalars = slab[:, _INDEX_ROWS + 1 :].view(torch.float32).unsqueeze(-1).unbind()
+    for update, table, coeff in zip(updates, indices, scalars, strict=True):
+        programs = triton.cdiv(update.tensors[0].numel(), SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM)
+        _launch_fused([update], table, coeff, programs, grad_scale, skip, 1)
+
+
 def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
-    """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
-    index, hparams, num_programs = _launch_tables(updates)
+    """Step one group launch or a batch of independent singleton launches on the same device."""
     device = updates[0].tensors[0].device
+    if len(updates) > 1 and _stage_singletons(device):
+        _launch_singletons(updates, grad_scale, skip)
+        return
+    index, hparams, num_programs = _launch_tables(updates)
     # A pageable copy would synchronize the stream at the step's head.
     index = index.pin_memory().to(device, non_blocking=True)
     hparams = hparams.pin_memory().to(device, non_blocking=True)
@@ -455,9 +479,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
                         continue
-                    launch = pending[update.group_key]
+                    device = update.tensors[0].device
+                    # Hardware-specialized singletons share only the copy, in parameter order.
+                    stage = _stage_singletons(device)
+                    launch = pending[(device,) if stage else update.group_key]
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                    if len(launch) == (_SINGLETONS_PER_COPY if stage else _tensors_per_launch(device)):
                         _fused_adam_bf16_step(launch, grad_scale, skip)
                         launch.clear()
                     continue
