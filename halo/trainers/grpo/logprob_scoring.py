@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from torch import nn
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
+from trl.trainer.utils import selective_log_softmax
 
 from halo.distributed.context_parallel.sequence_chunks import cp_shift_against_full_labels
 from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
@@ -29,7 +30,7 @@ from halo.models.introspection.module_tree import embedding_module, find_module_
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import iter_balancing_routers
 from halo.models.moe.family_specs import attention_reads_row_positions
-from halo.models.segment_markers import segment_markers_for
+from halo.models.segment_markers import SegmentMarkers, segment_markers_for
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
@@ -128,6 +129,24 @@ def dense_row_spans(
 
 def _completion_window(parts: Sequence[torch.Tensor], width: int) -> torch.Tensor:
     return torch.stack([F.pad(part, (0, 0) * (part.dim() - 1) + (0, width - part.size(0))) for part in parts])
+
+
+def indexed_completion_logps(model, input_ids, attention_mask, logits_to_keep):
+    """Keep the wrapped model's projection, logit transform and scoring precision on just the prediction sites."""
+    spans, counts = dense_row_spans(attention_mask, logits_to_keep)
+    # An empty completion keeps a masked slot, so even an all-empty rank trains through the head.
+    widths = [max(count, 1) for count in counts]
+    rows = build_packed_rows(input_ids, spans, widths, SegmentMarkers(cu_seq_lens=True), keep_columns=True)
+    logits = model(
+        input_ids=rows.input_ids,
+        position_ids=rows.position_ids,
+        use_cache=False,
+        logits_to_keep=rows.hidden_index,
+        **rows.kwargs,
+    ).logits
+    targets = rows.input_ids.index_select(1, rows.hidden_index + 1)
+    logps = selective_log_softmax(logits, targets)
+    return _completion_window(logps[0].split(widths), logits_to_keep)
 
 
 def rows_forward_densely(model, batch_size: int) -> bool:

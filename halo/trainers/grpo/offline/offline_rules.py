@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 
 from datasets import Dataset
+from transformers import MuseGlimmerConfig
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -55,6 +56,22 @@ def reject_offline_pp_options(args, parallelism_config, peft_config, compute_met
             f"the first step): set both max_prompt_length (got {args.max_prompt_length!r}) and "
             f"max_completion_length (got {args.max_completion_length!r}) to positive values."
         )
+
+
+def supports_indexed_logits(args, parallelism_config, config, attn: str | None) -> bool:
+    """Glimmer accepts a vector of prediction sites and passes explicit row boundaries through both attention kinds."""
+    return (
+        isinstance(config, MuseGlimmerConfig)
+        and attn == "flash_attention_4"
+        and not args.use_chunked_grpo_logprobs
+        and args.per_device_train_batch_size > 1
+        and args.disable_dropout
+        and not args.kl_beta
+        and parallelism_config is not None
+        and not parallelism_config.is_cp_mode
+        and not parallelism_config.is_pp_mode
+        and not parallelism_config.is_tp_mode
+    )
 
 
 def forwards_rows_alone(args, parallelism_config, config) -> bool:

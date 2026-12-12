@@ -90,6 +90,8 @@ DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 
 
 The default path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always takes this path, as do the [row-position families](#row-positions). Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
 
+On Muse Glimmer with FA4, a full fine-tune with dropout disabled, no KL term, no TP, CP or PP and more than one training row per device packs the full-logits call. Each token keeps its original padded column for RoPE. Explicit cumulative lengths isolate the rows. The model projects the hidden state before each real completion token through its own scaled and softcapped head. An empty completion keeps one masked site so the head participates on every rank. The vocabulary width and scoring precision stay the same. Evaluation still uses the padded call.
+
 ### MoE balancing
 
 `moe_balancing: aux_loss` warns and does nothing (a policy-gradient loss adds no router aux term), or raises at construction with `output_router_logits` on and a positive `router_aux_loss_coef`. `bias_update` works on a family whose bias exports ([Callbacks](../callbacks.md#balancingbiascallback)). The recipes set `none`.
