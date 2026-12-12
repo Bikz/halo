@@ -66,6 +66,9 @@ _TUNED_HEAD_DIM = 256
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
+# The block index table is quadratic in tiles, even though the kernel visits only the listed blocks.
+# Cap it at 16 times the separate row tables while keeping the single-batch signature of the warm-up.
+_ROWS_PER_CALL = 16
 # The narrowest query/key or value head Inductor's FlexAttention kernel takes (``tl.dot``'s minimum); a narrower
 # one keeps SDPA, as a head wider than FLASH_MAX_HEAD_DIM does.
 FLEX_MIN_HEAD_DIM = 16
@@ -78,7 +81,7 @@ _DOCUMENTS_ATTR = "_flex_sliding_documents"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
-# Every call has one shape family per attention signature (one padded row, a block mask, autocast off, all
+# Every call has one shape family per attention signature (one sequence of tiles, a block mask, autocast off, all
 # inputs requiring grad or none), so it compiles twice, a training and a forward-only graph, both at warm-up.
 _compiled_flex = torch.compile(flex_attention, dynamic=True)
 
@@ -140,20 +143,33 @@ def interval_block_mask(first: torch.Tensor, last: torch.Tensor, kv_len: int) ->
     )
 
 
-def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
+def row_block_masks(attention_mask: torch.Tensor, rows_per_call: int = 1) -> list[BlockMask] | None:
     """``None`` when a row allows some query a non-contiguous set of keys, left to SDPA. Built once per mask."""
-    masks = getattr(attention_mask, _BLOCK_MASKS_ATTR, None)
+    cache = f"{_BLOCK_MASKS_ATTR}_{rows_per_call}"
+    masks = getattr(attention_mask, cache, None)
     if masks is not None:
         return masks or None
     kv_len = attention_mask.shape[-1]
     masks = []
-    for row in attention_mask.to(torch.bool):
-        intervals = key_intervals(row[0])
+    for group in attention_mask.split(rows_per_call):
+        intervals = key_intervals(group[:, 0].flatten(0, 1).bool())
         if intervals is None:
             masks = []
             break
-        masks.append(interval_block_mask(*intervals, kv_len))
-    setattr(attention_mask, _BLOCK_MASKS_ATTR, masks)
+        if group.shape[0] == 1:
+            masks.append(interval_block_mask(*intervals, kv_len))
+            continue
+        # Never straddle two rows in a tile. Translating both bounds by the same key offset also
+        # preserves empty intervals. Every participating tile keeps its original reduction order.
+        rows = group.shape[0]
+        width = kv_len + _pad_to_tile(kv_len)
+        offsets = torch.arange(rows, device=group.device, dtype=torch.int32)[:, None] * width
+        bounds = []
+        for edge, empty in zip(intervals, (width, -1), strict=True):
+            aligned = torch.nn.functional.pad(edge.view(rows, -1), (0, _pad_to_tile(group.shape[-2])), value=empty)
+            bounds.append((aligned + offsets).flatten())
+        masks.append(interval_block_mask(*bounds, rows * width))
+    setattr(attention_mask, cache, masks)
     return masks or None
 
 
@@ -183,12 +199,16 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
     return documents
 
 
-def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
-    """Each batch row of ``[B, H, S, D]`` as a contiguous ``[1, H, S', D]``, ``S'`` padded to whole tiles."""
+def _aligned_rows(tensor: torch.Tensor) -> torch.Tensor:
+    """Concatenate tile-aligned rows inside attention as a contiguous [1, H, rows * padded_length, D]."""
+    # A view flattened across rows would specialize the warmed graph on its original row length.
+    # One owning allocation also lets every row reuse the same small zero slice.
+    rows = tensor.split(1)
     padding = _pad_to_tile(tensor.shape[-2])
-    return [
-        torch.nn.functional.pad(row, (0, 0, 0, padding)) if padding else row.contiguous() for row in tensor.split(1)
-    ]
+    if padding:
+        zeros = tensor.new_zeros((1, tensor.shape[1], padding, tensor.shape[-1]))
+        rows = tuple(part for row in rows for part in (row, zeros))
+    return torch.cat(rows, dim=2).contiguous()
 
 
 def _resolve_sliding_kernel_options(query: torch.Tensor) -> dict | None:
@@ -220,6 +240,7 @@ def _block_sparse_attention(
     value: torch.Tensor,
     block_masks: list[BlockMask],
     scaling: float | None,
+    rows_per_call: int = 1,
 ) -> torch.Tensor:
     """Returns ``[B, S, H, D]``."""
     q_len = query.shape[-2]
@@ -230,23 +251,21 @@ def _block_sparse_attention(
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value = (t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value))
     kernel_options = _resolve_sliding_kernel_options(query)
-    rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
+    groups = zip(*(t.split(rows_per_call) for t in (query, key, value)), block_masks, strict=True)
+    outputs = []
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        out = torch.cat(
-            [
-                _compiled_flex(
-                    q,
-                    k,
-                    v,
-                    block_mask=block_mask,
-                    scale=scaling,
-                    enable_gqa=query.shape[1] != key.shape[1],
-                    kernel_options=kernel_options,
-                )
-                for q, k, v, block_mask in rows
-            ]
-        )
-    return out[:, :, :q_len].transpose(1, 2).contiguous()
+        for q, k, v, block_mask in groups:
+            out = _compiled_flex(
+                _aligned_rows(q),
+                _aligned_rows(k),
+                _aligned_rows(v),
+                block_mask=block_mask,
+                scale=scaling,
+                enable_gqa=query.shape[1] != key.shape[1],
+                kernel_options=kernel_options,
+            )
+            outputs.append(out[0].unflatten(1, (q.shape[0], -1)).permute(1, 2, 0, 3)[:, :q_len])
+    return outputs[0].contiguous() if len(outputs) == 1 else torch.cat(outputs)
 
 
 class _Fp32ScoreMatmul(torch.autograd.Function):
@@ -451,6 +470,7 @@ def flex_sliding_attention(
     scaling: float | None = None,
     sliding_window: int | None = None,
     is_causal: bool | None = None,
+    group_flex_rows: bool = False,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
@@ -479,9 +499,10 @@ def flex_sliding_attention(
         causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
-        block_masks = row_block_masks(attention_mask)
+        rows_per_call = _ROWS_PER_CALL if group_flex_rows else 1
+        block_masks = row_block_masks(attention_mask, rows_per_call)
         if block_masks is not None:
-            return _block_sparse_attention(query, key, value, block_masks, scaling), None
+            return _block_sparse_attention(query, key, value, block_masks, scaling, rows_per_call), None
     if mem_efficient_only and _varlen_serves(query, key, attention_mask):
         documents = causal_documents(attention_mask)
         if documents is not None:

@@ -438,7 +438,11 @@ class OfflineGRPOTrainer(
                 sites[:, -logits_to_keep - 1 : -1] = valid
                 with gemma4_active_tokens(attention_mask):
                     logits = model(
-                        input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=sites, use_cache=False
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        logits_to_keep=sites,
+                        use_cache=False,
+                        group_flex_rows=True,
                     ).logits
                 labels = input_ids[:, -logits_to_keep:][valid]
                 scores = selective_log_softmax(logits[None], labels[None])

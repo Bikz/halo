@@ -1,17 +1,20 @@
 #!/usr/bin/env python
-"""Gemma 4 offline GRPO keeps the padded decoder and cuts only expert traffic and completion logits."""
+"""Gemma 4 offline GRPO keeps projection shapes while reducing expert traffic, head work and attention calls."""
 
 from unittest.mock import patch
 
 import pytest
 import torch
+from torch.nn.attention import flex_attention as flex_api
 
 from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models.attention import sdpa_flex_sliding as sliding
 from halo.models.attention.sdpa_flex_sliding import register_flex_sliding_attention
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.trainers.grpo.offline.offline_rules import selects_gemma4_tokens
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from tests.common.flex_sliding import no_device_check
 from tests.common.offline_grpo import make_offline_tokenizer, offline_grpo_config, offline_grpo_dataset
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
@@ -91,6 +94,7 @@ def test_the_decoder_retains_its_grid_and_recomputation_routes_the_same_real_tok
         reference, dense_grads = score(False)
         actual, grads = score(True)
     assert calls[1]["input_ids"].equal(ids) and calls[1]["attention_mask"].equal(mask)
+    assert "group_flex_rows" not in calls[0] and calls[1]["group_flex_rows"]
     selector = calls[1]["logits_to_keep"]
     assert selector.dtype == torch.bool
     assert selector.nonzero().equal(targets.nonzero() + torch.tensor([0, ids.size(1) - keep - 1]))
@@ -110,6 +114,43 @@ def test_live_functional_attention_dropout_and_balancing_keep_padded_scoring(tra
     assert not selects_gemma4_tokens(model, args, parallelism, "bias_update")
     with patch.object(model.model.language_model.layers[0].self_attn, "attention_dropout", 0.1):
         assert not selects_gemma4_tokens(model, args, parallelism, "none")
+
+
+def test_aligned_flex_tiles_isolate_rows_and_reuse_the_single_sequence_layout():
+    torch.manual_seed(43)
+    n = 137
+    ids = torch.arange(n)
+    left = torch.tensor([0, 6, 30])[:, None, None]
+    span = ids[:, None] - ids[None]
+    mask = ((ids >= left) & (span >= 0) & (span < 128))[:, None]
+    x = [torch.randn(3, n, h, 16, dtype=torch.float64).transpose(1, 2).requires_grad_() for h in (2, 1, 1)]
+    aligned = sliding.row_block_masks(mask, sliding._ROWS_PER_CALL)
+    assert len(sliding.row_block_masks(mask)) == len(x[0])
+    assert aligned is sliding.row_block_masks(mask, sliding._ROWS_PER_CALL)
+    with (
+        patch.object(flex_api, "_validate_device", no_device_check),
+        patch.object(sliding, "_compiled_flex", wraps=flex_api.flex_attention) as kernel,
+    ):
+        actual = sliding._block_sparse_attention(*x, aligned, 0.125, sliding._ROWS_PER_CALL)
+    kernel.assert_called_once()
+    for tensor in kernel.call_args.args:
+        assert tensor.is_contiguous() and tensor._base is None
+        assert tensor.shape[0] == 1 and tensor.shape[-2] == len(x[0]) * 256
+    q, k, v = x
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q, k.repeat_interleave(2, 1), v.repeat_interleave(2, 1), attn_mask=mask, scale=0.125
+    ).transpose(1, 2)
+    torch.testing.assert_close(actual, expected)
+    seed = torch.randn_like(actual)
+    seed[0].zero_()
+    got = torch.autograd.grad(actual, x, seed)
+    want = torch.autograd.grad(expected, x, seed)
+    for a, b in zip(got, want, strict=True):
+        torch.testing.assert_close(a, b)
+        assert not a[0].count_nonzero()
+    disjoint = mask.clone()
+    disjoint[1, 0, -1, 32] = False
+    assert sliding.row_block_masks(disjoint, sliding._ROWS_PER_CALL) is None
 
 
 if __name__ == "__main__":
