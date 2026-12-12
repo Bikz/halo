@@ -9,7 +9,7 @@ from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
 from halo.models.attention.selection import effective_attn_implementation
-from halo.models.introspection.config_access import text_config
+from halo.models.introspection.config_access import config_sources, text_config
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.runtime.consensus import reject_across_ranks
@@ -72,6 +72,7 @@ def selects_gemma4_tokens(model, args, parallelism_config, moe_balancing: str | 
         and not text.num_kv_shared_layers
         and text.use_bidirectional_attention in (None, False, "vision")
         and effective_attn_implementation(model.config) == SDPA_FLEX_SLIDING
+        and not any(getattr(cfg, "output_router_logits", False) for cfg in config_sources(model.config))
         and not args.use_chunked_grpo_logprobs
         and args.per_device_train_batch_size > 1
         and args.disable_dropout
@@ -85,6 +86,7 @@ def selects_gemma4_tokens(model, args, parallelism_config, moe_balancing: str | 
         and not args.kl_beta
         and moe_balancing == "none"
         and parallelism_config is not None
+        and parallelism_config.expert_lora is None
         and parallelism_config.needs_ep_layers
         and not parallelism_config.is_cp_mode
         and not parallelism_config.is_pp_mode

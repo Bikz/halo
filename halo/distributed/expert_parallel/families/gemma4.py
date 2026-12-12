@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -12,16 +13,29 @@ import torch.nn as nn
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import GEMMA4
+from halo.runtime.consensus import rank_max
 
-_active_tokens: ContextVar[torch.Tensor | None] = ContextVar("gemma4_active_tokens", default=None)
+
+@dataclass
+class _Gemma4Dispatch:
+    indices: torch.Tensor
+    empty_receiver: bool = False
+
+    def needs_dense_dispatch(self) -> bool:
+        # Every rank decides together. A zero-gradient bank decays Adam momentum, an unused one does not.
+        return bool(rank_max([int(self.empty_receiver)])[0])
+
+
+_active_tokens: ContextVar[_Gemma4Dispatch | None] = ContextVar("gemma4_active_tokens", default=None)
 
 
 @contextmanager
-def gemma4_active_tokens(attention_mask: torch.Tensor) -> Iterator[None]:
+def gemma4_active_tokens(attention_mask: torch.Tensor) -> Iterator[_Gemma4Dispatch]:
     """Keep the padded layout for attention and routing. Send only real rows to the experts."""
-    token = _active_tokens.set(attention_mask.flatten().nonzero(as_tuple=True)[0])
+    dispatch = _Gemma4Dispatch(attention_mask.flatten().nonzero(as_tuple=True)[0])
+    token = _active_tokens.set(dispatch)
     try:
-        yield
+        yield dispatch
     finally:
         _active_tokens.reset(token)
 
@@ -44,6 +58,12 @@ class EPGemma4MoELayer(EPMoELayerBase):
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """No-op: the sibling ``Gemma4TextRouter`` passes the routing decision in already made."""
 
+    def _compute_experts(self, tokens, *args, **kwargs):
+        # The received tensor has a host-known size, even on an owner that got no packets.
+        if tokens.shape[0] == 0 and (dispatch := _active_tokens.get()) is not None:
+            dispatch.empty_receiver = True
+        return super()._compute_experts(tokens, *args, **kwargs)
+
     def forward(  # type: ignore[override]
         self,
         hidden_states: torch.Tensor,
@@ -51,7 +71,8 @@ class EPGemma4MoELayer(EPMoELayerBase):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         """Match ``Gemma4TextExperts.forward``: tokens are already flat ``[B*S, H]``."""
-        active = _active_tokens.get()
+        dispatch = _active_tokens.get()
+        active = dispatch.indices if dispatch is not None else None
         # Recompute can run on another thread after the forward context has closed. Replay the row map
         # from this checkpoint invocation so dispatch and combine see the same token order in both passes.
         scope = active_recompute_scope()

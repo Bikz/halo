@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch.nn.attention import flex_attention as flex_api
 
-from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer
+from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer, gemma4_active_tokens
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention import sdpa_flex_sliding as sliding
 from halo.models.attention.sdpa_flex_sliding import register_flex_sliding_attention
@@ -123,10 +123,61 @@ def test_the_decoder_retains_its_grid_and_recomputation_routes_the_same_needed_t
     assert any(g.count_nonzero() for g in grads.values()) != empty
 
 
+def test_empty_receiver_retries_from_the_start_even_when_only_a_peer_was_empty(trainer):
+    model = trainer.model.train()
+    layers = model.model.language_model.layers
+    for layer in layers:
+        layer.experts = EPGemma4MoELayer(layer.experts, single_process_ep_config(layer.experts.num_experts))
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    expert = layers[0].experts
+    ids = torch.tensor([[0, 4, 5, 0], [3, 4, 6, 7]])
+    mask = ids.ne(0)
+
+    with gemma4_active_tokens(mask) as local:
+        expert._compute_experts(
+            torch.empty(0, expert.hidden_dim),
+            torch.empty(0, 2, dtype=torch.long),
+            torch.empty(0, 2),
+            torch.float32,
+            recv_counts=None,
+        )
+    assert local.needs_dense_dispatch()
+
+    def run(compact):
+        model.zero_grad()
+        trainer._select_gemma4_tokens = compact
+        scores = trainer._get_per_token_logps(model, ids, mask, 2)
+        (scores * mask[:, -2:]).sum().backward()
+        return scores.detach(), {k: p.grad for k, p in model.named_parameters() if p.grad is not None}
+
+    expected = run(False)
+    calls = []
+    model.register_forward_pre_hook(lambda _m, _args, kw: calls.append(kw), with_kwargs=True)
+    with (
+        patch("halo.distributed.expert_parallel.families.gemma4.rank_max", return_value=[1]) as vote,
+        patch("halo.trainers.grpo.offline.trainer._warned", set()),
+        patch("halo.trainers.grpo.offline.trainer.is_global_main_process", side_effect=[False, True, True]),
+        patch("halo.trainers.grpo.offline.trainer.logger.warning") as warning,
+    ):
+        actual = run(True)
+        vote.assert_called_once_with([0])
+        warning.assert_not_called()
+        run(True)
+        run(True)
+    warning.assert_called_once()
+    assert "Retrying the padded forward" in warning.call_args.args[0]
+    assert [kw.get("group_flex_rows", False) for kw in calls] == [True, False] * 3
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_live_functional_attention_dropout_and_balancing_keep_padded_scoring(trainer):
     model, args, parallelism = trainer.model, trainer.args, trainer.parallelism_config
     assert selects_gemma4_tokens(model, args, parallelism, "none")
     assert not selects_gemma4_tokens(model, args, parallelism, "bias_update")
+    with patch.object(model.config.get_text_config(), "output_router_logits", True, create=True):
+        assert not selects_gemma4_tokens(model, args, parallelism, "none")
+    with patch.object(parallelism, "expert_lora", object()):
+        assert not selects_gemma4_tokens(model, args, parallelism, "none")
     with patch.object(model.model.language_model.layers[0].self_attn, "attention_dropout", 0.1):
         assert not selects_gemma4_tokens(model, args, parallelism, "none")
 

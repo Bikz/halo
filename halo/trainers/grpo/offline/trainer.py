@@ -47,6 +47,7 @@ from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, c
 from halo.distributed.expert_parallel.families.gemma4 import gemma4_active_tokens
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
+from halo.log import warn_once
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -83,6 +84,7 @@ from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
+_warned: set = set()
 
 
 class OfflineGRPOTrainer(
@@ -441,10 +443,26 @@ class OfflineGRPOTrainer(
                 expert_rows = gemma4_active_tokens(needed)
                 options = {"group_flex_rows": True, "use_cache": False}
             # Keep the original head grid. Its row count can change the hidden-state gradient in bf16.
-            with expert_rows:
-                logits = model(
-                    input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1, **options
-                ).logits
+            inputs = {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+                "logits_to_keep": logits_to_keep + 1,
+            }
+            with expert_rows as dispatch:
+                logits = model(**inputs, **options).logits
+            if dispatch is not None and dispatch.needs_dense_dispatch():
+                # Padding routes can change through depth. Only a fresh dense forward knows which banks
+                # the original computation reached. Release the first graph and its EP handles before retry.
+                del logits
+                if is_global_main_process():
+                    warn_once(
+                        logger,
+                        _warned,
+                        "gemma4_empty_receiver",
+                        "A Gemma 4 expert bank received no active tokens. Retrying the padded forward "
+                        "to preserve optimizer updates.",
+                    )
+                logits = model(**inputs).logits
             logits = logits[:, :-1, :]  # (B, L-1, V)
 
             input_ids = input_ids[:, -logits_to_keep:]
