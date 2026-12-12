@@ -90,6 +90,12 @@ DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 
 
 The default path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always takes this path, as do the [row-position families](#row-positions). Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
 
+### Packing Nemotron-H training rows
+
+The chunked scorer sends all real tokens of a Nemotron-H text micro-batch through the backbone in one call. FlashAttention reads a separate causal sequence per row. The convolution and Mamba scan reset on each change of `seq_idx`. Each row keeps its original completion targets, advantage and share of the loss denominator.
+
+Packing requires more than one training row per device, `disable_dropout: true`, `kl_beta: 0` and `moe_balancing: none`. EP must stay within one NVLink domain. CP, PP, TP and expert TP keep their own layouts. The script lets the loader select FlashAttention unless the config pins a backend. A dense backend or evaluation keeps the usual scoring path.
+
 ### MoE balancing
 
 `moe_balancing: aux_loss` warns and does nothing (a policy-gradient loss adds no router aux term), or raises at construction with `output_router_logits` on and a positive `router_aux_loss_coef`. `bias_update` works on a family whose bias exports ([Callbacks](../callbacks.md#balancingbiascallback)). The recipes set `none`.

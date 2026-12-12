@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 
 from datasets import Dataset
+from transformers import NemotronHConfig
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -55,6 +56,25 @@ def reject_offline_pp_options(args, parallelism_config, peft_config, compute_met
             f"the first step): set both max_prompt_length (got {args.max_prompt_length!r}) and "
             f"max_completion_length (got {args.max_completion_length!r}) to positive values."
         )
+
+
+def supports_offline_packing(args, parallelism_config, config, moe_balancing: str | None) -> bool:
+    """A whole training batch can share one varlen forward. Removing pads must not change a router's
+    load update, and a cross-domain EP dispatch has a token ceiling that a flattened batch can exceed."""
+    return (
+        isinstance(config, NemotronHConfig)
+        and args.use_chunked_grpo_logprobs
+        and args.per_device_train_batch_size > 1
+        and args.disable_dropout
+        and not args.kl_beta
+        and moe_balancing == "none"
+        and parallelism_config is not None
+        and not parallelism_config.is_cp_mode
+        and not parallelism_config.is_pp_mode
+        and not parallelism_config.is_tp_mode
+        and not parallelism_config.is_expert_tp_mode
+        and not parallelism_config.requires_rdma
+    )
 
 
 def forwards_rows_alone(args, parallelism_config, config) -> bool:

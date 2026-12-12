@@ -32,9 +32,10 @@ from halo.entrypoints.script import (
     with_distributed_teardown,
 )
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
+from halo.model_loading.parallel.model_source import fetch_checkpoint_config
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.runtime.collectives import barrier
-from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
+from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input, supports_offline_packing
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
 
@@ -120,6 +121,15 @@ def main():
     requested_attn = default_padded_attn_implementation(
         model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
     )
+    if (
+        requested_attn == "sdpa"
+        and not model_config.attn_implementation
+        and offline_grpo_config.use_chunked_grpo_logprobs
+    ):
+        config = fetch_checkpoint_config(model_config, tag="offline_packing")
+        if supports_offline_packing(offline_grpo_config, parallelism_config, config, args.moe_balancing):
+            # The loader picks the installed flash backend. A dense fallback keeps the padded path.
+            requested_attn = None
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn
     )

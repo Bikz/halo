@@ -48,6 +48,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
@@ -74,9 +75,11 @@ from halo.trainers.grpo.offline.offline_rules import (
     reject_unsupported_reference_input,
     require_tokenizer,
     resolve_pp_max_length,
+    supports_offline_packing,
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.rounds.packed_rules import reject_unpackable_model
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -168,6 +171,12 @@ class OfflineGRPOTrainer(
         args.max_length = resolve_pp_max_length(args, parallelism_config)
         model = resolve_trainer_model(model, args, parallelism_config=parallelism_config)
         reject_encoder_decoder(model)
+        attn = effective_attn_implementation(model.config)
+        if is_flash_attn_implementation(attn) and supports_offline_packing(
+            args, parallelism_config, model.config, kwargs.get("moe_balancing")
+        ):
+            reject_unpackable_model(model, attn)
+            self._packs_microbatches = True
         self._use_chunked_grpo_logprobs |= forwards_rows_alone(
             args, parallelism_config, getattr(model, "config", None)
         )

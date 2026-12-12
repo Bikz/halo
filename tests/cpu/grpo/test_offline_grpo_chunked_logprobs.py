@@ -8,11 +8,14 @@ import pytest
 import torch
 from datasets import Dataset
 from peft import LoraConfig, get_peft_model
-from transformers import Qwen3Config, Qwen3ForCausalLM
+from transformers import NemotronHConfig, Qwen3Config, Qwen3ForCausalLM
 
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_grpo_rows, verify_degenerate_drop
+from halo.trainers.grpo.offline.offline_rules import supports_offline_packing
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
-from tests.common.models import TINY_QWEN3_CONFIG
+from tests.common.models import TINY_NEMOTRON_H_CONFIG, TINY_QWEN3_CONFIG
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 SEED = 17
 PROMPT_LENS = (5, 3, 7)
@@ -49,6 +52,74 @@ def _collated_batch(vocab_size: int):
 def _logps(model, chunked):
     input_ids, attention_mask, logits_to_keep = _collated_batch(model.config.vocab_size)
     return _stub_trainer(chunked)._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+
+
+def test_packing_keeps_the_same_microbatch_and_excludes_live_router_updates():
+    args = SimpleNamespace(
+        use_chunked_grpo_logprobs=True, per_device_train_batch_size=3, disable_dropout=True, kl_beta=0
+    )
+    modes = dict.fromkeys(("is_cp_mode", "is_pp_mode", "is_tp_mode", "is_expert_tp_mode", "requires_rdma"), False)
+    parallel = SimpleNamespace(**modes)
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    assert supports_offline_packing(args, parallel, config, "none")
+    assert not supports_offline_packing(args, parallel, Qwen3Config(), "none")
+    assert not supports_offline_packing(args, parallel, config, "bias_update")
+    for mode in modes:
+        assert not supports_offline_packing(args, SimpleNamespace(**(modes | {mode: True})), config, "none")
+    for field, value in {
+        "use_chunked_grpo_logprobs": False,
+        "per_device_train_batch_size": 1,
+        "disable_dropout": False,
+        "kl_beta": 0.1,
+    }.items():
+        changed = SimpleNamespace(**(vars(args) | {field: value}))
+        assert not supports_offline_packing(changed, parallel, config, "none")
+
+
+def test_nemotron_packed_offline_scores_and_gradients_match_independent_rows():
+    torch.manual_seed(SEED)
+    model = tiny_family_model(
+        TINY_MOE_FAMILIES["nemotron_h"], overrides={"attn_implementation": "sdpa", "moe_latent_size": None}
+    ).train()
+    trainer = _stub_trainer(chunked=True)
+    trainer.model = model
+    ids, mask, keep = _collated_batch(model.config.vocab_size)
+    rows = []
+    for i, (p, c) in enumerate(zip(PROMPT_LENS, COMPLETION_LENS, strict=True)):
+        tokens = ids[i : i + 1, -keep - p : ids.size(1) - keep + c]
+        scores = model(input_ids=tokens, use_cache=False).logits[0, p - 1 : -1].double().log_softmax(-1)
+        rows.append(scores.gather(1, tokens[0, p:, None]).squeeze(1))
+    expected = torch.cat(rows)
+    # Equal group sizes cancel from the DAPO denominator. Each advantage weights its row's real targets.
+    weights = torch.repeat_interleave(torch.tensor([-1.0, 0.25, 0.75]), torch.tensor(COMPLETION_LENS))
+    (expected * weights).mean().backward()
+    grads = {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+    calls = []
+    handle = hidden_state_backbone(model).register_forward_pre_hook(
+        lambda _, args, kw: calls.append(kw["input_ids"].shape), with_kwargs=True
+    )
+    trainer._packs_microbatches = True
+    actual = trainer._get_per_token_logps(model, ids, mask, keep)[mask[:, -keep:].bool()]
+    handle.remove()
+    assert calls == [(1, int(mask.sum()))]
+    torch.testing.assert_close(actual.double(), expected, rtol=1e-5, atol=1e-6)
+    (actual * weights).mean().backward()
+    assert grads.keys() == {n for n, p in model.named_parameters() if p.grad is not None}
+    error, scale = 0.0, 0.0
+    for name, p in model.named_parameters():
+        if name in grads:
+            torch.testing.assert_close(p.grad, grads[name], rtol=1e-5, atol=1e-6, msg=name)
+            error += (p.grad - grads[name]).double().square().sum().item()
+            scale += grads[name].double().square().sum().item()
+    assert scale > 0 and (error / scale) ** 0.5 < 1e-6
+
+    changed = ids.clone()
+    changed[0] = (ids[0] + 1) % model.config.vocab_size
+    with torch.no_grad():
+        after = trainer._get_per_token_logps(model, changed, mask, keep)[mask[:, -keep:].bool()]
+    suffix = slice(COMPLETION_LENS[0], None)
+    torch.testing.assert_close(after[suffix], actual[suffix], rtol=0, atol=1e-6)
 
 
 def _clamped_logps(model, chunked, advantages, min_log_prob):
