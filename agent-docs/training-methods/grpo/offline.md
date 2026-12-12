@@ -90,6 +90,14 @@ DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 
 
 The default path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always takes this path, as do the [row-position families](#row-positions). Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
 
+### Gemma 4 expert dispatch
+
+Gemma 4 MoE keeps the padded grid for attention and routing. Changing a projection's row count can change bf16 rounding enough to select a different expert. EP sends only tokens with an active attention mask, including prompt tokens, and puts the expert results back in their original rows. A checkpoint keeps the row indices for recomputation.
+
+The language head projects only positions that predict real completion tokens. The trainer restores the scores to the completion grid before computing the loss. An empty completion contributes no score.
+
+This path applies during full fine-tuning of causal text with local EP, `sdpa_flex_sliding` and the full-logits scorer. It requires a training batch size above one, disabled dropout, zero KL and `moe_balancing: none`. Evaluation, shared KV layers and per-layer input embeddings keep the regular scorer.
+
 ### MoE balancing
 
 `moe_balancing: aux_loss` warns and does nothing (a policy-gradient loss adds no router aux term), or raises at construction with `output_router_logits` on and a positive `router_aux_loss_coef`. `bias_update` works on a family whose bias exports ([Callbacks](../callbacks.md#balancingbiascallback)). The recipes set `none`.

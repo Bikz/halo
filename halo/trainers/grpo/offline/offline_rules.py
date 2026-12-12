@@ -3,9 +3,13 @@
 from collections.abc import Mapping
 
 from datasets import Dataset
+from transformers import Gemma4ForCausalLM, Gemma4ForConditionalGeneration
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
+from halo.models.attention.selection import effective_attn_implementation
+from halo.models.introspection.config_access import text_config
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.runtime.consensus import reject_across_ranks
@@ -55,6 +59,39 @@ def reject_offline_pp_options(args, parallelism_config, peft_config, compute_met
             f"the first step): set both max_prompt_length (got {args.max_prompt_length!r}) and "
             f"max_completion_length (got {args.max_completion_length!r}) to positive values."
         )
+
+
+def selects_gemma4_tokens(model, args, parallelism_config, moe_balancing: str | None) -> bool:
+    """Only the causal text path with a boolean logits selector and no pad-dependent routing objective."""
+    if not isinstance(model, (Gemma4ForCausalLM, Gemma4ForConditionalGeneration)):
+        return False
+    text = text_config(model.config)
+    return (
+        text.enable_moe_block
+        and not text.hidden_size_per_layer_input
+        and not text.num_kv_shared_layers
+        and text.use_bidirectional_attention in (None, False, "vision")
+        and effective_attn_implementation(model.config) == SDPA_FLEX_SLIDING
+        and not args.use_chunked_grpo_logprobs
+        and args.per_device_train_batch_size > 1
+        and args.disable_dropout
+        # Functional attention dropout survives disable_dropout_in_model.
+        and not text.attention_dropout
+        and not any(
+            getattr(layer, "attention_dropout", 0)
+            for layer in model.modules()
+            if getattr(layer, "config", None) is text
+        )
+        and not args.kl_beta
+        and moe_balancing == "none"
+        and parallelism_config is not None
+        and parallelism_config.needs_ep_layers
+        and not parallelism_config.is_cp_mode
+        and not parallelism_config.is_pp_mode
+        and not parallelism_config.is_tp_mode
+        and not parallelism_config.is_expert_tp_mode
+        and not parallelism_config.requires_rdma
+    )
 
 
 def forwards_rows_alone(args, parallelism_config, config) -> bool:

@@ -2,11 +2,28 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import GEMMA4
+
+_active_tokens: ContextVar[torch.Tensor | None] = ContextVar("gemma4_active_tokens", default=None)
+
+
+@contextmanager
+def gemma4_active_tokens(attention_mask: torch.Tensor) -> Iterator[None]:
+    """Keep the padded layout for attention and routing. Send only real rows to the experts."""
+    token = _active_tokens.set(attention_mask.flatten().nonzero(as_tuple=True)[0])
+    try:
+        yield
+    finally:
+        _active_tokens.reset(token)
 
 
 class EPGemma4MoELayer(EPMoELayerBase):
@@ -34,6 +51,18 @@ class EPGemma4MoELayer(EPMoELayerBase):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         """Match ``Gemma4TextExperts.forward``: tokens are already flat ``[B*S, H]``."""
-        return self._dispatch_compute_combine(
-            hidden_states, top_k_index.long(), top_k_weights.float(), hidden_states.dtype
-        )
+        active = _active_tokens.get()
+        # Recompute can run on another thread after the forward context has closed. Replay the row map
+        # from this checkpoint invocation so dispatch and combine see the same token order in both passes.
+        scope = active_recompute_scope()
+        if scope is not None:
+            active = scope.slot(self, "gemma4_tokens").setdefault("indices", active)
+        tokens = hidden_states
+        if active is not None:
+            tokens = hidden_states.index_select(0, active)
+            top_k_index = top_k_index.index_select(0, active)
+            top_k_weights = top_k_weights.index_select(0, active)
+        out = self._dispatch_compute_combine(tokens, top_k_index.long(), top_k_weights.float(), tokens.dtype)
+        if active is None:
+            return out
+        return out.new_zeros(hidden_states.shape).index_copy_(0, active, out)

@@ -43,6 +43,7 @@ from halo.data.collators.offline_grpo import (
     OfflineGRPODataCollatorWithPadding,
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
+from halo.distributed.expert_parallel.families.gemma4 import gemma4_active_tokens
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
@@ -74,6 +75,7 @@ from halo.trainers.grpo.offline.offline_rules import (
     reject_unsupported_reference_input,
     require_tokenizer,
     resolve_pp_max_length,
+    selects_gemma4_tokens,
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
@@ -93,6 +95,7 @@ class OfflineGRPOTrainer(
     """Full fine-tuning freezes run-start per-token reference scores in each checkpoint; PEFT scores its base with
     adapters disabled; native expert LoRA uses an explicit frozen base model."""
 
+    _select_gemma4_tokens = False
     _tag_names = ["trl", "offline-grpo"]
 
     # Single-forward objective whose denominators come from batch metadata alone; the KL reference
@@ -170,6 +173,9 @@ class OfflineGRPOTrainer(
         reject_encoder_decoder(model)
         self._use_chunked_grpo_logprobs |= forwards_rows_alone(
             args, parallelism_config, getattr(model, "config", None)
+        )
+        self._select_gemma4_tokens = peft_config is None and selects_gemma4_tokens(
+            model, args, parallelism_config, kwargs.get("moe_balancing")
         )
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
@@ -425,6 +431,18 @@ class OfflineGRPOTrainer(
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
         if self._scores_full_logits:
+            if getattr(self, "_select_gemma4_tokens", False) and model.training:
+                valid = attention_mask[:, -logits_to_keep:].bool()
+                # Each completion token is predicted by its predecessor, including the last prompt token.
+                sites = torch.zeros_like(attention_mask, dtype=torch.bool)
+                sites[:, -logits_to_keep - 1 : -1] = valid
+                with gemma4_active_tokens(attention_mask):
+                    logits = model(
+                        input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=sites, use_cache=False
+                    ).logits
+                labels = input_ids[:, -logits_to_keep:][valid]
+                scores = selective_log_softmax(logits[None], labels[None])
+                return scores.new_zeros(valid.shape).masked_scatter_(valid, scores)
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
                 input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1

@@ -5,17 +5,17 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-gemma
+- Model: google/gemma-4-26B-A4B-it
+- Category (optimization tracks): other
+- Reference row (optimization tracks): gemma4-26b-a4b-offline-grpo-ep8
+- Best-use tracks: none
+- Team lead: @Bikz
+- Branch of the public fork that holds the final code: opt-gemma
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Padding changes the shapes of attention and router projections. Changing those shapes can change which experts a token reaches. Gemma keeps the original grid through both projections, dispatches only active tokens and reuses their indices on checkpoint replay. The head projects the predecessors of supervised tokens, an idea also described in [earlier public work](https://github.com/valtteri-hashlist/halo/blob/e67ebf40d98285342a479780f79d80fa749d6ae5/competition/submission.yaml).
 
 ## Result
 

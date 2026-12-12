@@ -18,6 +18,8 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix).
 
 - Storage: `gate_up_proj [E, H, 2M]`, `down_proj [E, M, H]` (matmul convention; the HF checkpoint is `[E, 2M, H]` / `[E, H, M]`, transposed on load). Compute via Grouped GEMM.
 
+[Offline GRPO](../training-methods/grpo/offline.md#gemma-4-expert-dispatch) can skip padding in expert dispatch while preserving the router's original input grid.
+
 ### Precision flags
 
 Gemma 4's router sitting outside the EP layer changes how the precision flags behave:
