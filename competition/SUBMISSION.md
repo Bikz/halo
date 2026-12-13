@@ -40,7 +40,7 @@ With staged weights the candidate took **317.65 s** (5.3 minutes) and the base 4
 
 Halo’s [offline scorer](https://github.com/whitecircle/halo/blob/b33183caa566f75af85d7d9d71b53f28ac91bd47/halo/trainers/grpo/offline/trainer.py) and [packed inputs](https://github.com/whitecircle/halo/blob/b33183caa566f75af85d7d9d71b53f28ac91bd47/halo/trainers/grpo/packed_forward.py) supply the original training path and document layout. Modal hosted the comparison. Codex (GPT-6) assisted with implementation and tests. Claude Opus 5.5 contributed early profiling. Google Antigravity (Gemini) helped scope workloads.
 
-We nominate the shared Modal workflow once, on opt-nemotron. Glimmer shows how the same replay design works on a different model. The selected Codex records cover design, local parity and the paired verdict. They omit prompts, personal details, other agents’ sessions and the later cold test.
+We nominate the shared Modal workflow once, on opt-nemotron. Glimmer shows how the same replay design works on a different model. We checked the updated replay tools offline after the paired run. The selected Codex records cover design, local parity and the paired verdict. They omit prompts, personal details, other agents’ sessions and the later cold test.
 
 ## Limits
 
