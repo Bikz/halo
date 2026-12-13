@@ -59,3 +59,7 @@ def test_qwen3_budget_retains_only_affordable_layers_and_restores_on_error(monke
     layers[0].gradient_checkpointing = False
     with retention.qwen3_retention(model, ids, sites):
         assert [layer.gradient_checkpointing for layer in layers] == [False, True, True, True]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

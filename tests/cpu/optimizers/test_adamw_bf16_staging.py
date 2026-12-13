@@ -52,3 +52,7 @@ def test_staged_singletons_keep_order_programs_scalars_and_alignment(monkeypatch
     ps[0].grad = torch.ones(2 * sizes[0], dtype=ps[0].dtype)[::2]
     with pytest.raises(ValueError, match="contiguous"):
         optimizer.step()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

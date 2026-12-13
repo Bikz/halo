@@ -53,3 +53,7 @@ def test_each_answer_reads_only_its_prefix(monkeypatch, empty):
         actual = gradients(rows.qwen3_logps(model, ids, mask, 3))
     assert model.config._attn_implementation == "sdpa"
     torch.testing.assert_close(actual, reference, rtol=2e-5, atol=2e-6)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
