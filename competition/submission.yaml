@@ -31,10 +31,10 @@ track: "opt-mistral"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Batch Mistral tokenization without changing how documents pack"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Filtering changes which documents land together. We fill groups with surviving text across Arrow chunk boundaries, tokenize them in parallel and commit them in source order. That preserves the original best-fit ties. When the tokenizer or worker budget is unsuitable, Halo keeps its existing route."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16"
+  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
+  gpus: 1
+  hardware: ""
+  minutes: 1.39
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,25 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
   seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  baseline: 1519.3
+  value: 12052.5
+  conditions: 'reference row mistral-small-4-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
+    map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base d18283633f241412d888c2d9a3c3858698be38bd, gain 7.9331 (+693.31%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 95.4/38.7, 39.9. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 57.5/56.7. The head''s warm-up launch in the clock over its measured median: whole sample 1.06. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.59/0.11 by process tree, 0.59/0.11
+    by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 1519.3
+    value: 12052.5
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -92,8 +99,8 @@ optimization:
   category: "data-processing"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
+  dataset: "HuggingFaceFW/fineweb-edu"
+  subset: "sample-10BT"
   dataset_reason: ""
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
@@ -138,7 +145,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -148,18 +155,18 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+trajectories: ["competition/artifacts/trajectories.tar.gz"]
+builds_on: ["https://github.com/whitecircle/halo/blob/d18283633f241412d888c2d9a3c3858698be38bd/halo/data/preprocessed/preparation.py", "https://github.com/whitecircle/halo/blob/d18283633f241412d888c2d9a3c3858698be38bd/halo/data/pipeline/coordinated_map.py"]
+writeup: "https://huggingface.co/spaces/bikrambrar/halo-mistral-bikz"
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: ["competition/artifacts/opt-mistral-result.json", "competition/artifacts/opt-mistral-report.log"]
+agents: [{"name": "OpenAI Codex", "model": "GPT-6"}]
+notes: "CPU only. The schema retains its default gpus value of 1 and a blank hardware field. The job used zero GPUs and no model weights. The 16 pinned CPUs on Hugging Face Jobs processed the same 100,000 inputs. All 10 recordings agree on 88 blocks, 22,345 packed rows and 91,192,682 tokens. The whole process took 95.4 s on stock and 38.7 s on the candidate by median. The independent cold commands took 142.646 s and 83.278 s. The selected Codex records run from design through the CPU verdict. We omitted prompts, personal details and unrelated activity."
+limitations: "This measures plain text with the pinned tokenizer, appended EOS and best-fit packing in scratch scope. Tokenizer structure, Unicode and library versions matter. The result covers data preparation. It makes no claim about training throughput or model quality."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "mistralai/Mistral-Small-4-119B-2603", reference_row: "mistral-small-4-data-processing-cpu16"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {"model": "mistralai/Mistral-Small-4-119B-2603", "reference_row": "mistral-small-4-data-processing-cpu16", "measured_commit": "e87fb460df0a1327fb05ab0a7b4635b8975d6427", "result_sha256": "c1273fbcb4a9e4bde224853e4ace8b74a366a6876cd25f9a8aa3c146c1efe81a", "model_revision": "a11f36bebf709121056b1dbcc943d1c6afbe494d", "dataset_revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9", "point": "sample", "article_sha256": "dac9e3703f26a59cf74e1808119c13b780b6036e07d5f664d6f5b3b075e00ba5", "study_sha256": "57e6bd01339f7b7d94c2263bdf4add620462d6512e6c93036d41ff408798d80c", "throughput_ratio": "7.9331", "image": "public.ecr.aws/whitecircle/halo:hopper-1.3.0", "input_rows": "100,000", "packed_rows": "22,345", "tokens": "91,192,682", "digest_blocks": "88", "actual_gpu_count": "0", "cold_seconds": "83.278", "base_cold_seconds": "142.646"}
