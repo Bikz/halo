@@ -6,11 +6,11 @@
 - Model: Qwen/Qwen3-4B-Instruct-2507
 - Category (optimization tracks): other
 - Reference row (optimization tracks): qwen3-4b-offline-grpo-1gpu
-- Best-use tracks: none
+- Best-use tracks: lovable
 - Team lead: @Bikz
 - Branch of the public fork that holds the final code: opt-hf
 
-[Interactive writeup](https://huggingface.co/spaces/bikrambrar/halo-qwen-bikz)
+[Interactive writeup](https://huggingface.co/spaces/bikrambrar/halo-qwen-bikz) · [Lovable repeat explorer](https://halo-training-lab.lovable.app/#opt-hf/compare/6144x8)
 
 ## What changed and why
 
@@ -43,7 +43,7 @@ Batch eight used 14.33 GiB more peak allocated memory. Use native Qwen3, automat
 
 ## Agent records
 
-The Codex session records cover design, implementation, local testing, the GPU comparison and cold verification. We removed unrelated work, private details and repeated status checks.
+The Codex session records cover design, implementation, local testing, the GPU comparison and cold verification. We removed unrelated work, private details and repeated status checks. The later Lovable work covers the interactive study only.
 
 ## Acknowledgment
 
