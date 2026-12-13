@@ -1,12 +1,14 @@
 """Ordered packed raw-text bakes in bounded batches, with HF handling ambiguous pretokenization."""
 
 import json
+import logging
 import unicodedata
 from bisect import bisect_left, insort
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from importlib import metadata
+from itertools import islice
 from tempfile import NamedTemporaryFile
 
 import numpy as np
@@ -14,10 +16,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset
 from tokenizers.models import BPE
+from tokenizers.pre_tokenizers import ByteLevel
 from transformers.tokenization_utils_tokenizers import TokenizersBackend
 
 from halo.data.pipeline import coordinated_map as maps
 from halo.data.pipeline.rejected_rows import report_rejected_rows
+from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_backend import _equivalence_probes, gigatoken
 
 try:
@@ -25,6 +29,9 @@ try:
 except ImportError:
     ak = None
 
+
+logger = logging.getLogger(__name__)
+_SCHEMA = pa.schema([("input_ids", pa.list_(pa.int32())), ("seq_lengths", pa.list_(pa.int32()))])
 
 # Unicode class changes between pretokenizers include new scripts and a lower-case phonetic letter.
 _DISPUTED = r"[^\p{L}\p{M}\p{N}\p{P}\p{S}\p{Z}\p{C}]|\x{295}"
@@ -58,7 +65,11 @@ _TEKKEN_SPLIT = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm
 def _tekken(pre):
     if pre is None:
         return False
-    parts = json.loads(pre.__getstate__()).get("pretokenizers", [])
+    try:
+        parts = json.loads(pre.__getstate__()).get("pretokenizers", [])
+    except Exception:
+        # Custom Python splitters raise an untyped exception when asked to serialize.
+        return False
     return (
         len(parts) == 2
         and parts[0] == {"type": "Split", "pattern": {"Regex": _TEKKEN_SPLIT}, "behavior": "Isolated", "invert": False}
@@ -71,6 +82,16 @@ def _tekken(pre):
 def _encoder(tokenizer):
     if gigatoken is None or ak is None or type(tokenizer) is not TokenizersBackend:
         return None
+    try:
+        if (
+            metadata.version("gigatoken"),
+            metadata.version("tokenizers"),
+            pa.__version__,
+            unicodedata.unidata_version,
+        ) != ("0.9.0", "0.23.1", "24.0.0", "15.0.0"):
+            return None
+    except metadata.PackageNotFoundError:
+        return None
     hf = tokenizer.backend_tokenizer
     if (
         type(hf.model) is not BPE
@@ -82,16 +103,21 @@ def _encoder(tokenizer):
         or not _tekken(hf.pre_tokenizer)
         or hf.model.dropout
         or tokenizer.split_special_tokens
+        or tokenizer.eos_token_id is None
         or not 0 <= tokenizer.eos_token_id < 2**31
-        or unicodedata.unidata_version != "15.0.0"
-        or metadata.version("gigatoken") != "0.9.0"
-        or metadata.version("tokenizers") != "0.23.1"
         or hf.normalizer is not None
         or hf.encode_special_tokens
         or hf.truncation
         or hf.padding
         or any(t.lstrip or t.rstrip or t.single_word or t.normalized for t in hf.get_added_tokens_decoder().values())
     ):
+        return None
+    # A literal outside the byte alphabet can shadow a multibyte sequence in the alternate encoder.
+    vocab = hf.get_vocab(with_added_tokens=False)
+    alphabet = set(ByteLevel.alphabet())
+    if not alphabet.issubset(vocab) or not set("".join(vocab)).issubset(alphabet):
+        return None
+    if max(vocab.values()) >= len(vocab) or len(set(vocab.values())) != len(vocab):
         return None
     try:
         encoder = gigatoken.Tokenizer(tokenizer)
@@ -141,8 +167,8 @@ def _pack(rows, eos, capacity):
     return pa.table({"input_ids": ids, "seq_lengths": parts})
 
 
-def _process(docs, *, encoder, hf, eos, capacity):
-    # Strip empty validity masks and rebase sliced Arrow strings before handing offsets to Rust.
+def _encode(docs, encoder, parallel=None):
+    # Rust consumes a non-null string array with rebased int64 offsets, including on Arrow slices.
     strings = docs.cast(pa.large_string())
     _, cuts, raw = strings.buffers()
     offsets = np.frombuffer(cuts, np.int64)[strings.offset : strings.offset + len(strings) + 1]
@@ -151,61 +177,83 @@ def _process(docs, *, encoder, hf, eos, capacity):
         len(strings),
         [None, pa.py_buffer(offsets - offsets[0]), raw.slice(offsets[0], offsets[-1] - offsets[0])],
     )
-    batch = encoder.encode_batch(ak.from_arrow(view), parallel=False)
-    encoded = ak.to_arrow(batch, extensionarray=False)
-    spans = encoded.offsets.to_numpy()
-    slab = memoryview(encoded.values.to_numpy())
-    rows = [slab[i:j] for i, j in zip(spans[:-1], spans[1:], strict=True)]
-    for i in np.flatnonzero(pc.match_substring_regex(view, _DISPUTED).to_numpy(zero_copy_only=False)):
-        rows[i] = np.asarray(hf.encode(view[int(i)].as_py(), add_special_tokens=False).ids, np.uint32)
-    return _pack(rows, eos, capacity)
+    encoded = ak.to_arrow(encoder.encode_batch(ak.from_arrow(view), parallel=parallel), extensionarray=False)
+    spans, slab = encoded.offsets.to_numpy(), memoryview(encoded.values.to_numpy())
+    return [slab[i:j] for i, j in zip(spans[:-1], spans[1:], strict=True)]
+
+
+def _process(docs, *, encoder, hf, eos, capacity, parallel=None):
+    # Never send a disputed document to the alternate splitter.
+    uncertain = pc.match_substring_regex(docs, _DISPUTED)
+    count = pc.sum(uncertain).as_py()
+    if count:
+        known = pc.filter(docs, pc.invert(uncertain))
+        rows = _encode(known, encoder, parallel) if len(known) else []
+        for i in pc.indices_nonzero(uncertain).to_pylist():
+            ids = hf.encode(docs[i].as_py(), add_special_tokens=False).ids
+            rows.insert(i, np.asarray(ids, np.uint32))
+    else:
+        rows = _encode(docs, encoder, parallel)
+    if len(rows) != len(docs):
+        raise RuntimeError("The tokenizer changed the number of documents in a batch.")
+    return _pack(rows, eos, capacity), len(docs), count
 
 
 def _write(dataset, tokenizer, config, split):
     encoder = _encoder(tokenizer)
     if encoder is None:
+        logger.info(
+            "Using Halo's row tokenizer for %s because the installed backend or tokenizer is incompatible with batch encoding.",
+            split,
+        )
         return None
-    workers = max(1, maps.resolve_map_num_proc(config.num_proc))
+    available = available_cpu_count()
+    workers = max(1, min(available, maps.resolve_map_num_proc(config.num_proc)))
     work = partial(
         _process,
         encoder=encoder,
+        # Share Rayon's pool only at the full CPU allocation. Gigatoken's auto mode also
+        # falls back to serial inside multiprocessing workers and after fork.
+        parallel=None if workers == available and workers > 1 else False,
         hf=tokenizer.backend_tokenizer,
         eos=tokenizer.eos_token_id,
         capacity=config.max_length,
     )
-    queue = deque()
-    groups = iter(_groups(dataset, config.text_field))
-    kept = 0
+    kept = delegated = 0
     with (
         NamedTemporaryFile(suffix=".arrow", dir=maps._scratch_cache_dir, delete=False) as file,
         ThreadPoolExecutor(workers) as pool,
     ):
-        for block in groups:
-            kept += len(block)
-            queue.append(pool.submit(work, block))
-            if len(queue) >= 2 * workers:
-                break
+        jobs = (pool.submit(work, block) for block in _groups(dataset, config.text_field))
+        queue = deque(islice(jobs, workers))
         if not queue:
+            logger.info("No raw text to batch in %s. Running the standard row rejection checks.", split)
             return None
-        first = queue.popleft().result()
-        with pa.ipc.new_stream(file, first.schema) as writer:
-            writer.write_table(first)
-            for block in groups:
-                kept += len(block)
-                queue.append(pool.submit(work, block))
-                writer.write_table(queue.popleft().result())
+        with pa.ipc.new_stream(file, _SCHEMA) as writer:
             while queue:
-                writer.write_table(queue.popleft().result())
+                table, documents, uncertain = queue.popleft().result()
+                if job := next(jobs, None):
+                    queue.append(job)
+                kept += documents
+                delegated += uncertain
+                writer.write_table(table)
+    logger.info(
+        "Packed %s documents in order with %s workers using Gigatoken for %s and the HF tokenizer for %s.",
+        kept,
+        workers,
+        kept - delegated,
+        delegated,
+    )
     report_rejected_rows(len(dataset), kept, f"tokenization of '{split}' (rows over max_length={config.max_length})")
     return Dataset.from_file(file.name)
 
 
 def uses_packed_text(config):
     return (
-        not config.is_vlm
+        config.pack_sequences
+        and not config.is_vlm
         and config.mode == "text"
         and not config.train_on_completions_only
-        and config.pack_sequences
         and config.packing_strategy == "bfd"
         and config.max_length > 0
         and config.tokenizer_backend == "hf"
@@ -215,15 +263,16 @@ def uses_packed_text(config):
 
 
 def packed_text(dataset, tokenizer, config, split):
+    """Packed rows in scratch scope only. Return None for Halo to run its normal map and pack."""
+    if not uses_packed_text(config) or not maps._scratch_cache_dir:
+        return None
     if (
-        not uses_packed_text(config)
-        or not maps._scratch_cache_dir
-        or tokenizer.eos_token_id is None
-        or "input_ids" in dataset.column_names
+        "input_ids" in dataset.column_names
         or "attention_mask" in dataset.column_names
         or dataset.format["type"] is not None
         or getattr(dataset.features.get(config.text_field), "dtype", None) not in ("string", "large_string")
     ):
+        logger.info("Using Halo's row tokenizer for %s to preserve the source schema or format.", split)
         return None
     return maps.run_load_rank_first(
         partial(_write, dataset, tokenizer, config, split), f"encoding and packing {split}"
