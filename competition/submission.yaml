@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -28,13 +28,13 @@ track: "opt-nemotron"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: ["modal", "lovable"]
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Pack eight Nemotron offline GRPO rows into one backbone call"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "With FlashAttention 4, the offline scorer calls the Nemotron backbone once per row. The trainer now joins real spans for one backbone pass, scores the packed targets and restores each completion window. Attention, convolution and the Mamba scan each respect document boundaries. Experts see a larger dispatch while the objective, optimizer and shared output projection stay unchanged."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -44,7 +44,8 @@ base_commit: "b33183caa566f75af85d7d9d71b53f28ac91bd47"
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
+# We run this from a clean checkout on the public Halo image of the release base_commit is on (1.3.0 before the
+# branch moved to 1.3.1, 1.3.1 after), on a single node, and compare with what you
 # report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
 # time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
 # The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
@@ -54,11 +55,11 @@ base_commit: "b33183caa566f75af85d7d9d71b53f28ac91bd47"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-offline-grpo-ep8 --point 6144x8"
+  config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-offline-grpo-ep8.yaml"
+  gpus: 8
+  hardware: "B200"
+  minutes: 8.23
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +69,26 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: samples per second per GPU, geometric mean over the reference row's points
+  unit: samples/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 2.84
+  value: 11.2
+  conditions: 'reference row nemotron-3.5-lightning-offline-grpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps,
+    one discarded warm-up launch per side per point, 3 interleaved repeats per side, base b33183caa566f75af85d7d9d71b53f28ac91bd47,
+    gain 3.9520 (+295.20%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted
+    as 1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
+    allocated GiB, base/head: seq 6k, batch 8 40.2/37.6. Median seconds from launch to the end of step 1, base/head: seq 6k,
+    batch 8 161.5/158.5. Median seconds from launch to the start of the measured window, base/head: seq 6k, batch 8 173.1/161.6.
+    Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 6k, batch 8 0.5
+    (0.5 to 0.5)/0.5. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they
+    held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k, batch
+    8 378/378, as the first base repeat.'
+  points:
+  - label: seq 6k, batch 8
+    baseline: 2.84
+    value: 11.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,12 +98,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "async-rl"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "openbmb/UltraFeedback"
+  subset: "train"
+  dataset_reason: "The reference row uses stored completions and rewards. FineWeb text alone cannot supply the GRPO groups."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -120,8 +129,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Modal ran CPU cache checks, CUDA probes and single-node training. The paired comparison occupied 6.573 B200 GPU-hours (estimated GPU cost $49.23 before credits). All 64 rank loads used one checkpoint on a shared Volume. The article separates setup time from training. The replay checks the offline snapshot before requesting GPUs."
+  url: "https://huggingface.co/spaces/bikrambrar/halo-nemotron-bikz"           # where to look at what you built, for example a demo
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -138,7 +147,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -148,18 +157,18 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+trajectories: ["competition/artifacts/trajectories.tar.gz"]
+builds_on: ["https://github.com/whitecircle/halo/blob/b33183caa566f75af85d7d9d71b53f28ac91bd47/halo/trainers/grpo/logprob_scoring.py", "https://github.com/whitecircle/halo/blob/b33183caa566f75af85d7d9d71b53f28ac91bd47/halo/models/families/nemotron_h.py"]
+writeup: "https://huggingface.co/spaces/bikrambrar/halo-nemotron-bikz"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: ["competition/artifacts/opt-nemotron-result.json", "competition/artifacts/opt-nemotron-logs.tar.gz"]
+agents: [{"name": "OpenAI Codex", "model": "GPT-6"}, {"name": "Claude", "model": "Opus 5.5"}, {"name": "Google Antigravity", "model": "Gemini"}]
+notes: "Only the packing change is enabled. Both sides passed the input, first-step, mean and finite-loss checks. The printed update records agree. The elapsed minutes include a fresh public download and data build. Privacy-filtered Codex session records cover design, implementation, local tests, the GPU comparison and cold verification. We omitted unrelated material, private details, other agents’ sessions and repetitive status checks. The Gemini version was not recorded. We nominate the shared Modal workflow once, on opt-nemotron."
+limitations: "The B200 result uses FlashAttention 4 with zero attention dropout. Check the effective attention probability. Disabling dropout modules alone can leave it active. In a CPU test of backend selection (EXP-032), nonzero attention dropout on Hopper could trigger a FlashAttention 3 error where stock Halo chose SDPA. A CPU simulation of FlashAttention 2 showed that packing can change scores and gradients even with identical seeds. A follow-up CPU test (EXP-038) restored the stock selector and skipped packing when attention dropout was active. That fix is absent from the measured commit. Use stock Halo if attention dropout is nonzero. We did not measure online generation or long-run quality. This offline path requires chunked scoring, disabled dropout, no KL penalty and fixed router bias. Longer groups can raise peak memory. Kernel rounding can change the exact loss trajectory."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {"model": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "reference_row": "nemotron-3.5-lightning-offline-grpo-ep8", "measured_commit": "21af6185d490081fb3a30081996828679b6b4b98", "result_sha256": "1a12a3bbd99a57ef5ea62e4949e373c20ac7bf9c610ff34cc42ede2c79a7e7ba", "throughput_ratio": "3.9520", "cold_seconds": "493.71", "article_sha256": "f2a1ac2912a4b758c7c91e59ba58efeea7959c1a8f8b7a8f8985eb0870e8fb41", "study_sha256": "42e9be30cdd5e2274f98a9cd506a2683fc36faead5e9121c799b630efd20dcab"}
