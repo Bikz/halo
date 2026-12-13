@@ -583,5 +583,40 @@ def test_fused_first_step_matches_the_eager_step_interpreted():
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
 
 
+def test_grouped_launch_conserves_order_and_declines_shared_storage(monkeypatch):
+    launched = []
+    cap = adamw_bf16._MAX_TENSORS_PER_LAUNCH
+
+    def launch(updates, index, scalars, programs, scale, skip, table_size):
+        expected, coeff, count = adamw_bf16._launch_tables(updates)
+        assert torch.equal(index, expected) and coeff.data_ptr() % 16 == scalars.data_ptr() % 16 == 0
+        assert torch.equal(scalars.view(torch.int32), coeff.view(torch.int32))
+        assert count == programs and table_size == cap
+        launched.append([id(u.param) for u in updates])
+
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", launch)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda t: t)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    ps = [_CudaParameter(torch.ones(16, dtype=torch.bfloat16)) for _ in range(cap + 4)]
+    opt = adamw_bf16.AdamWBF16([(f"w{i}", p) for i, p in enumerate(ps)])
+    opt._group_device = ps[0].device
+    for p in ps[:-1]:
+        p.grad = torch.ones_like(p)
+    opt.step()
+    assert launched == [list(map(id, ps[:cap])), list(map(id, ps[cap:-1]))]
+    assert all(opt.state[p]["step"] == 1 for p in ps)
+    launched.clear()
+    monkeypatch.setattr(adamw_bf16, "_fused_adam_bf16_step", lambda us, *args: launched.append([id(us[0].param)]))
+    for p in ps[2:]:
+        p.grad = None
+    ps[0].grad = ps[1].grad
+    opt.step()
+    assert launched == [[id(ps[0])], [id(ps[1])]]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="outside CUDA graph capture"):
+        opt.step()
+    assert all(opt.state[p]["step"] == 2 for p in ps)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

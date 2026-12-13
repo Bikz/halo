@@ -6,12 +6,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
-from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.models.moe.family_specs import GEMMA4
 from halo.runtime.consensus import rank_max
 
@@ -20,6 +22,10 @@ from halo.runtime.consensus import rank_max
 class _Gemma4Dispatch:
     indices: torch.Tensor
     empty_receiver: bool = False
+    remaining_assignments: int | None = None
+    owner_load: list[int] | None = None
+    spills: int = 0
+    budget: int = 0
 
     def needs_dense_dispatch(self) -> bool:
         # Every rank decides together. A zero-gradient bank decays Adam momentum, an unused one does not.
@@ -58,11 +64,29 @@ class EPGemma4MoELayer(EPMoELayerBase):
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """No-op: the sibling ``Gemma4TextRouter`` passes the routing decision in already made."""
 
-    def _compute_experts(self, tokens, *args, **kwargs):
-        # The received tensor has a host-known size, even on an owner that got no packets.
-        if tokens.shape[0] == 0 and (dispatch := _active_tokens.get()) is not None:
+    def _compute_experts(self, tokens, experts, weights, output_dtype, *, recv_counts):
+        dispatch = _active_tokens.get()
+        if dispatch is not None and dispatch.owner_load is not None and recv_counts is not None:
+            dispatch.owner_load.append(sum(recv_counts))
+        if dispatch is not None and not tokens.shape[0]:
             dispatch.empty_receiver = True
-        return super()._compute_experts(tokens, *args, **kwargs)
+        elif (
+            dispatch is not None
+            and dispatch.remaining_assignments is not None
+            and recv_counts is not None
+            and torch.is_grad_enabled()
+            and active_recompute_scope() is None
+            and not in_backward_pass()
+        ):
+            # Distinct packets undercount the products saved by a many-to-one route. Only the local
+            # compute can replay independently. Dispatch and combine own collective backward handles.
+            assignments = sum(recv_counts)
+            if assignments > dispatch.remaining_assignments:
+                dispatch.spills += 1
+                compute = partial(super()._compute_experts, recv_counts=recv_counts)
+                return checkpoint(compute, tokens, experts, weights, output_dtype, use_reentrant=True)
+            dispatch.remaining_assignments -= assignments
+        return super()._compute_experts(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
     def forward(  # type: ignore[override]
         self,

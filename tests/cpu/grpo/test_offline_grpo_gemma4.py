@@ -12,6 +12,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention import sdpa_flex_sliding as sliding
 from halo.models.attention.sdpa_flex_sliding import register_flex_sliding_attention
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.trainers.grpo.offline import retention
 from halo.trainers.grpo.offline.offline_rules import selects_gemma4_tokens
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.flex_sliding import no_device_check
@@ -122,6 +123,20 @@ def test_the_decoder_retains_its_grid_and_recomputation_routes_the_same_needed_t
         torch.testing.assert_close(grads[name], dense_grads[name], atol=1e-5, rtol=1e-5, msg=name)
     assert any(g.count_nonzero() for g in grads.values()) != empty
 
+    states = [(layer.gradient_checkpointing, layer.self_attn.store_full_length_kv) for layer in layers]
+    with (
+        patch.object(retention, "_local_plan", return_value=(list(layers), len(layers), 5)),
+        patch.object(retention, "rank_min", return_value=[1]) as vote,
+        patch.object(expert, "_dispatch_compute_combine", wraps=expert._dispatch_compute_combine) as prefix,
+        patch.object(
+            layers[-1].experts, "_dispatch_compute_combine", wraps=layers[-1].experts._dispatch_compute_combine
+        ) as tail,
+    ):
+        torch.testing.assert_close(score(True), (actual, grads), rtol=0, atol=0)
+        vote.assert_called_once_with([len(layers)])
+        assert prefix.call_count == 2 and tail.call_count == 1
+    assert states == [(layer.gradient_checkpointing, layer.self_attn.store_full_length_kv) for layer in layers]
+
 
 def test_empty_receiver_retries_from_the_start_even_when_only_a_peer_was_empty(trainer):
     model = trainer.model.train()
@@ -174,6 +189,9 @@ def test_live_functional_attention_dropout_and_balancing_keep_padded_scoring(tra
     model, args, parallelism = trainer.model, trainer.args, trainer.parallelism_config
     assert selects_gemma4_tokens(model, args, parallelism, "none")
     assert not selects_gemma4_tokens(model, args, parallelism, "bias_update")
+    for alpha in (0.0, 5.0):
+        with patch.object(args, "neftune_noise_alpha", alpha):
+            assert not selects_gemma4_tokens(model, args, parallelism, "none")
     with patch.object(model.config.get_text_config(), "output_router_logits", True, create=True):
         assert not selects_gemma4_tokens(model, args, parallelism, "none")
     with patch.object(parallelism, "expert_lora", object()):
@@ -217,6 +235,48 @@ def test_aligned_flex_tiles_isolate_rows_and_reuse_the_single_sequence_layout(n,
     disjoint = mask.clone()
     disjoint[1, 0, -1, -2] = False
     assert sliding.row_block_masks(disjoint, group) is None
+
+
+def test_suffix_releases_the_kv_writer_even_when_the_forward_raises(trainer):
+    layers = list(trainer.model.train().model.language_model.layers)
+    enable_scoped_gradient_checkpointing(trainer.model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    ids = torch.ones(2, 7, dtype=torch.long)
+    writers = [layer.self_attn for layer in layers if layer.self_attn.store_full_length_kv]
+    assert writers
+    with (
+        gemma4_active_tokens(ids.bool()) as dispatch,
+        patch.object(retention, "_local_plan", return_value=(layers, len(layers), 5)),
+    ):
+        with (
+            pytest.raises(RuntimeError, match="interrupted"),
+            retention.gemma4_retention(trainer.model, ids, 2, dispatch),
+        ):
+            assert all(not layer.gradient_checkpointing for layer in layers)
+            assert all(not writer.store_full_length_kv for writer in writers)
+            assert dispatch.remaining_assignments == 5 * len(layers)
+            raise RuntimeError("interrupted")
+        assert dispatch.remaining_assignments is None
+        assert all(layer.gradient_checkpointing for layer in layers)
+        assert all(writer.store_full_length_kv for writer in writers)
+
+
+def test_budget_excludes_split_blocks_pending_frees_and_anything_past_the_allocator_limit(monkeypatch):
+    device = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (40, 200))
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda dev: 0.75)
+    stats = {
+        "reserved_bytes.all.current": 130,
+        "active_bytes.all.current": 100,
+        "inactive_split_bytes.all.current": 22,
+    }
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda dev: stats)
+    assert retention._headroom(device) == 28
+    assert retention._retained_layers([3, 18, 10], 28) == 2
+    assert retention._retained_layers([3, 18, 10], 27) == 1
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert retention._headroom(device) == 0
 
 
 if __name__ == "__main__":

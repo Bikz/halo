@@ -8,6 +8,7 @@ import logging
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
+from itertools import groupby, pairwise
 from typing import Any, NamedTuple
 
 import torch
@@ -256,7 +257,9 @@ def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdat
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
-def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
+def _launch_tables(
+    updates: Sequence[_FusedUpdate], *, spans: list[tuple[int, int]] | None = None
+) -> tuple[Tensor, Tensor, int]:
     """The int64 index table, the fp32 scalar table (rounded from Python floats as the launcher rounds a float
     argument) and the total program count. An empty update owns no program."""
     # One launch shares each role's dtype, so the first update's tensors give every role's base and element size.
@@ -280,6 +283,9 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
                     f"tensor with strides {tensor.stride()} at byte offset {byte_offset} beside a "
                     f"{n}-element parameter"
                 )
+            if spans is not None:
+                start = base + byte_offset
+                spans.append((start, start + n * size))
             column.append(byte_offset // size)
         num_programs += (n + per_program - 1) // per_program
     index = torch.tensor(rows, dtype=torch.int64)
@@ -340,6 +346,35 @@ def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | 
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
+def _hopper_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
+    """Launch disjoint runs together, preserving order across specializations and overlapping views."""
+    for (param, grad, ea, easq, _), run in groupby(updates, key=lambda update: update.group_key):
+        batch = list(run)
+        device = param[0]
+        spans = [(t.data_ptr(), t.data_ptr() + t.nbytes) for t in (grad_scale, skip) if t is not None]
+        index, scalars, programs = _launch_tables(batch, spans=spans)
+        spans.sort()
+        if (
+            param != ea
+            or param != easq
+            or grad[0] != device
+            or grad[1] not in (torch.bfloat16, torch.float32)
+            or any(end > start for (_, end), (start, _) in pairwise(spans))
+        ):
+            for update in batch:
+                _fused_adam_bf16_step([update], grad_scale, skip)
+            continue
+
+        # Word-pad the 7 x int64 table so an odd run still starts its fp32 table on a 16-byte boundary.
+        # Keep the fp32 bits intact. The pinned allocation and its device copy belong to this stream's step.
+        words = index.flatten()
+        pad = words[: len(batch) % 2]
+        slab = torch.cat((words, pad, scalars.flatten().view(torch.int64))).pin_memory().to(device, non_blocking=True)
+        indices = slab[: words.numel()].view_as(index)
+        coeff = slab[words.numel() + pad.numel() :].view(torch.float32).view_as(scalars)
+        _launch_fused(batch, indices, coeff, programs, grad_scale, skip, _MAX_TENSORS_PER_LAUNCH)
+
+
 def _scaled_grad(grad: Tensor, grad_scale: Tensor | None) -> Tensor:
     return grad if grad_scale is None else grad * grad_scale
 
@@ -388,7 +423,7 @@ def _eager_adam_bf16_step(
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    sm_100/103 and grouped sm_90 training, one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
 
     def __init__(
         self,
@@ -398,6 +433,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         eps: float = 1e-8,
         weight_decay: float = 0.01,
         use_triton: bool = True,
+        *,
+        grouped: bool = False,
     ):
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -411,6 +448,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
+        self._group_device = None
+        if grouped and use_triton:
+            devices = {p.device for g in self.param_groups for p in g["params"] if p.dtype == torch.bfloat16}
+            if len(devices) == 1:
+                device = devices.pop()
+                if device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0):
+                    self._group_device = device
         self._grad_scale: Tensor | None = None
 
     def defer_grad_scale(self, scale: Tensor) -> None:
@@ -426,6 +470,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure=None):
+        if self._group_device is not None and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Run the grouped AdamWBF16 step outside CUDA graph capture.")
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -436,6 +482,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
+        hopper = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
@@ -454,6 +501,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     fused_params.append(p)
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
+                        continue
+                    if update.tensors[0].device == self._group_device:
+                        hopper.append(update)
+                        if len(hopper) == _MAX_TENSORS_PER_LAUNCH:
+                            _hopper_step(hopper, grad_scale, skip)
+                            hopper.clear()
                         continue
                     launch = pending[update.group_key]
                     launch.append(update)
@@ -502,6 +555,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
+        if hopper:
+            _hopper_step(hopper, grad_scale, skip)
         for launch in pending.values():
             if launch:
                 _fused_adam_bf16_step(launch, grad_scale, skip)
@@ -519,6 +574,7 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         betas=(args.adam_beta1, args.adam_beta2),
         eps=args.adam_epsilon,
         weight_decay=args.weight_decay,
+        grouped=True,
     )
     if is_global_main_process():
         bf16_params = [p for g in grouped for p in g["params"] if p.dtype == torch.bfloat16]
@@ -528,6 +584,8 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         bf16_step = (
             "eager step"
             if launch_device is None
+            else f"fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch"
+            if optimizer._group_device is not None
             else f"fused Triton step, up to {_tensors_per_launch(launch_device)} per launch"
         )
         logger.info(

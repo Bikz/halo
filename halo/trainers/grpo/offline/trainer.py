@@ -81,6 +81,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.offline.retention import gemma4_retention
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -448,7 +449,7 @@ class OfflineGRPOTrainer(
                 "attention_mask": attention_mask,
                 "logits_to_keep": logits_to_keep + 1,
             }
-            with expert_rows as dispatch:
+            with expert_rows as dispatch, gemma4_retention(model, input_ids, logits_to_keep + 1, dispatch):
                 logits = model(**inputs, **options).logits
             if dispatch is not None and dispatch.needs_dense_dispatch():
                 # Padding routes can change through depth. Only a fresh dense forward knows which banks

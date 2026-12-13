@@ -76,6 +76,8 @@ def selects_gemma4_tokens(model, args, parallelism_config, moe_balancing: str | 
         and not args.use_chunked_grpo_logprobs
         and args.per_device_train_batch_size > 1
         and args.disable_dropout
+        # A retry must not draw a second embedding perturbation.
+        and getattr(args, "neftune_noise_alpha", None) is None
         # Functional attention dropout survives disable_dropout_in_model.
         and not text.attention_dropout
         and not any(
