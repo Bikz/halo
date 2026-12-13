@@ -1,7 +1,4 @@
-# Submission
-
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
+# Gemma 4 shares expert capacity across retained layers
 
 ## Track
 
@@ -15,31 +12,37 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Changing projection shapes can change expert selection and bf16 gradients. Gemma keeps the original attention, router and language head projections. It dispatches only the rows needed for attention or supervision and reuses their indices during checkpoint replay. Sliding attention groups tile-aligned rows while keeping their masks separate.
+Ranks agree how many final layers to retain. Each owner pools its expert allowance across them. Excess work can replay locally without changing the collective schedule. We also route fewer rows, retry with padding on an empty bank, isolate grouped attention rows and batch compatible BF16 optimizer calls.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Three scored pairs on eight H200s, seed 42, gave **1.5280908196×** steady throughput. All kit checks passed.
+
+| Measured point | Stock | Candidate |
+|---|---:|---:|
+| Samples/s/GPU, seq 6k, batch 8 | 5.58 | 8.53 |
+| Peak allocated GiB | 51.4 | 87.5 |
 
 ## How to reproduce
 
-```bash
-# the one command from run.command in submission.yaml
+```sh
+python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-offline-grpo-ep8 --point 6144x8
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Use Halo 1.3.0 on one eight-H200 node. [Paired result](artifacts/opt-gemma-result.json) · [Report](artifacts/opt-gemma-report.md) · [Study](https://huggingface.co/spaces/bikrambrar/halo-gemma)
+
+The separate candidate command returned zero after 298.304 seconds from empty caches, including downloads. Its worker failed when the audit rejected an escaped or chained raw path before hashing any raw files. The precise cause is unknown. The manifest rounds this observation up to 4.98 minutes. No verified cold pair.
 
 ## What it builds on
 
-We tested the selective language head described in [earlier public work](https://github.com/valtteri-hashlist/halo/blob/e67ebf40d98285342a479780f79d80fa749d6ae5/competition/submission.yaml). We dropped that change after a bf16 backward check exposed a difference in the hidden-state gradient.
+[An earlier Gemma entry](https://github.com/valtteri-hashlist/halo/blob/e67ebf40d98285342a479780f79d80fa749d6ae5/competition/submission.yaml) describes attention batching and checkpoint coordination. It inspired a selective vocabulary head trial we discarded after a BF16 gradient difference.
+
+The submission includes selected OpenAI Codex (GPT-6) excerpts covering design, local tests, GPU diagnostics, the standalone audit failure and the paired comparison through its verdict. Personal details, unrelated work and repeated polls were omitted.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Peak allocation rises. Full BF16 training only. Leave NEFTune unset. Partial freezing can undercount gathers. Avoid cross-dtype aliases. A narrow gradient test failed even on self-comparisons. No bitwise claim.
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @Bikz, 2026-12-07
